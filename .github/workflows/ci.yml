@@ -85,6 +85,7 @@ jobs:
           QUARANTINE_DAYS=7
           NOW=$(date +%s)
           FAILED=0
+          UNKNOWN=0
 
           # --- Load quarantine allowlist ---
           ALLOWLIST_FILE=".github/quarantine-allowlist.yml"
@@ -106,13 +107,14 @@ jobs:
           }
 
           # Get all resolved production + dev dependencies from package-lock.json
-          DEPS=$(npm ls --all --json 2>/dev/null | jq -r '
-            [.. | .dependencies? // empty | to_entries[] | "\(.key)@\(.value.version // "")"]
+          # --long gives each package's real name, which differs from its key when it is an alias
+          DEPS=$(npm ls --all --long --json 2>/dev/null | jq -r '
+            [.. | .dependencies? // empty | to_entries[] | "\(.value.name // .key)@\(.value.version // "")"]
             | unique[]' 2>/dev/null || true)
 
           if [ -z "$DEPS" ]; then
-            echo "No dependencies found, skipping."
-            exit 0
+            echo "::error::No dependencies found: npm ls returned nothing."
+            exit 1
           fi
 
           for DEP in $DEPS; do
@@ -126,15 +128,17 @@ jobs:
               continue
             fi
 
-            PUBLISHED=$(npm view "$PKG" --json time 2>/dev/null | jq -r --arg v "$VER" '.[$v] // empty' 2>/dev/null || true)
-            if [ -z "$PUBLISHED" ]; then
-              echo "  ⚠ Could not fetch publish date for $PKG@$VER"
-              continue
-            fi
-
-            PUB_EPOCH=$(date -d "$PUBLISHED" +%s 2>/dev/null || echo 0)
+            PUBLISHED=""
+            for ATTEMPT in 1 2 3; do
+              PUBLISHED=$(timeout 20 npm view "$PKG" --json time 2>/dev/null | jq -r --arg v "$VER" '.[$v] // empty' 2>/dev/null || true)
+              if [ -n "$PUBLISHED" ]; then break; fi
+              sleep $((ATTEMPT * 2))
+            done
+            PUB_EPOCH=0
+            if [ -n "$PUBLISHED" ]; then PUB_EPOCH=$(date -d "$PUBLISHED" +%s 2>/dev/null || echo 0); fi
             if [ "$PUB_EPOCH" -eq 0 ]; then
-              echo "  ⚠ Could not parse date for $PKG@$VER: $PUBLISHED"
+              echo "  ? UNKNOWN: no publish date found for $PKG@$VER"
+              UNKNOWN=$((UNKNOWN + 1))
               continue
             fi
 
@@ -150,6 +154,12 @@ jobs:
           if [ "$FAILED" -eq 1 ]; then
             echo ""
             echo "::error::One or more dependencies were published within the last $QUARANTINE_DAYS days. See above for details."
+            exit 1
+          fi
+
+          if [ "$UNKNOWN" -gt 0 ]; then
+            echo ""
+            echo "::error::Could not confirm the age of $UNKNOWN package(s), listed above. Re-run the job if a registry was unavailable."
             exit 1
           fi
 
